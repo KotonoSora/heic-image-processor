@@ -23,9 +23,23 @@ pub struct ImagesResponse {
     pub total: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessResponse {
+    pub success: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessStatusResponse {
+    pub is_processing: bool,
+    pub message: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessingConfig {
-    pub assets_dir: PathBuf,
+    pub todo_dir: PathBuf,
+    pub processing_dir: PathBuf,
+    pub done_dir: PathBuf,
     pub output_base_dir: PathBuf,
     pub original_quality: u8,
     pub thumbnail_quality: u8,
@@ -44,7 +58,9 @@ pub struct ImageSizes {
 impl Default for ProcessingConfig {
     fn default() -> Self {
         Self {
-            assets_dir: PathBuf::from("assets"),
+            todo_dir: PathBuf::from("assets/todo"),
+            processing_dir: PathBuf::from("assets/processing"),
+            done_dir: PathBuf::from("assets/done"),
             output_base_dir: PathBuf::from("build/assets"),
             original_quality: 90,
             thumbnail_quality: 80,
@@ -53,7 +69,7 @@ impl Default for ProcessingConfig {
                 small: 200,
                 medium: 600,
                 large: 1200,
-                default_thumbnail: 600, // Default thumbnail same as medium
+                default_thumbnail: 600,
             },
         }
     }

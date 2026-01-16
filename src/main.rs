@@ -4,7 +4,6 @@ mod server;
 
 use anyhow::Result;
 use models::ProcessingConfig;
-use processor::ImageProcessor;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
@@ -18,30 +17,26 @@ async fn main() -> Result<()> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    tracing::info!("Starting image processor...");
+    tracing::info!("Starting image processor server...");
 
     // Create processing config
     let config = ProcessingConfig::default();
 
-    // Process all images on startup
-    let processor = ImageProcessor::new(config);
-    let processed_images = processor.process_all()?;
-
-    tracing::info!(
-        "Image processing complete. {} images processed successfully.",
-        processed_images.len()
-    );
-
-    // Start web server
-    let app = server::create_router(processed_images);
+    // Start web server (no auto-processing)
+    let app = server::create_router(config);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
     tracing::info!("Server listening on http://0.0.0.0:3000");
     tracing::info!("API endpoints:");
+    tracing::info!("  POST /process - Trigger image processing (async)");
+    tracing::info!("  GET /process/status - Check if processing is in progress");
     tracing::info!("  GET /images - List all processed images");
     tracing::info!("  GET /health - Health check");
     tracing::info!("  GET /original/<filename> - Serve original converted images");
     tracing::info!("  GET /thumbnails/<filename> - Serve thumbnail images");
+    tracing::info!("");
+    tracing::info!("Place HEIC files in: assets/todo/");
+    tracing::info!("Call POST /process to start conversion");
 
     axum::serve(listener, app).await?;
 

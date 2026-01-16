@@ -16,11 +16,24 @@ impl ImageProcessor {
         Self { config }
     }
 
-    /// Find all HEIC/HEIF files in assets directory
-    pub fn find_source_images(&self) -> Result<Vec<PathBuf>> {
+    /// Ensure all required directories exist
+    pub fn ensure_directories(&self) -> Result<()> {
+        fs::create_dir_all(&self.config.todo_dir)?;
+        fs::create_dir_all(&self.config.processing_dir)?;
+        fs::create_dir_all(&self.config.done_dir)?;
+        fs::create_dir_all(self.config.output_base_dir.join("original"))?;
+        fs::create_dir_all(self.config.output_base_dir.join("thumbnails"))?;
+        fs::create_dir_all(self.config.output_base_dir.join("thumbnails/s"))?;
+        fs::create_dir_all(self.config.output_base_dir.join("thumbnails/m"))?;
+        fs::create_dir_all(self.config.output_base_dir.join("thumbnails/l"))?;
+        Ok(())
+    }
+
+    /// Find all HEIC/HEIF files in todo directory
+    pub fn find_todo_images(&self) -> Result<Vec<PathBuf>> {
         let mut images = Vec::new();
 
-        for entry in WalkDir::new(&self.config.assets_dir)
+        for entry in WalkDir::new(&self.config.todo_dir)
             .follow_links(true)
             .into_iter()
             .filter_map(|e| e.ok())
@@ -38,13 +51,60 @@ impl ImageProcessor {
         Ok(images)
     }
 
+    /// Move file to processing directory
+    fn move_to_processing(&self, source_path: &Path) -> Result<PathBuf> {
+        let filename = source_path
+            .file_name()
+            .context("No filename")?
+            .to_string_lossy();
+
+        let dest_path = self.config.processing_dir.join(filename.as_ref());
+
+        fs::rename(source_path, &dest_path).context("Failed to move file to processing")?;
+
+        Ok(dest_path)
+    }
+
+    /// Move file to done directory
+    fn move_to_done(&self, processing_path: &Path) -> Result<()> {
+        let filename = processing_path
+            .file_name()
+            .context("No filename")?
+            .to_string_lossy();
+
+        let dest_path = self.config.done_dir.join(filename.as_ref());
+
+        fs::rename(processing_path, dest_path).context("Failed to move file to done")?;
+
+        Ok(())
+    }
+
+    /// Move file back to todo directory (on failure)
+    fn move_back_to_todo(&self, processing_path: &Path) -> Result<()> {
+        let filename = processing_path
+            .file_name()
+            .context("No filename")?
+            .to_string_lossy();
+
+        let dest_path = self.config.todo_dir.join(filename.as_ref());
+
+        fs::rename(processing_path, dest_path).context("Failed to move file back to todo")?;
+
+        Ok(())
+    }
+
     /// Process all images in batches
-    pub fn process_all(&self) -> Result<Vec<ProcessedImage>> {
-        let source_images = self.find_source_images()?;
-        tracing::info!("Found {} HEIC/HEIF images to process", source_images.len());
+    pub fn process_all(&self) -> Result<(Vec<ProcessedImage>, usize)> {
+        let todo_images = self.find_todo_images()?;
+        tracing::info!("Found {} HEIC/HEIF images in todo", todo_images.len());
+
+        if todo_images.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
 
         let mut processed_images = Vec::new();
-        let batches: Vec<_> = source_images.chunks(self.config.batch_size).collect();
+        let mut failed_count = 0;
+        let batches: Vec<_> = todo_images.chunks(self.config.batch_size).collect();
 
         for (batch_idx, batch) in batches.iter().enumerate() {
             tracing::info!(
@@ -55,27 +115,54 @@ impl ImageProcessor {
             );
 
             for image_path in batch.iter() {
-                match self.process_single_image(image_path) {
+                let filename = image_path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("unknown");
+
+                // Move to processing directory
+                let processing_path = match self.move_to_processing(image_path) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        tracing::warn!("✗ Failed to move {} to processing: {}", filename, e);
+                        failed_count += 1;
+                        continue;
+                    }
+                };
+
+                // Process the image
+                match self.process_single_image(&processing_path) {
                     Ok(processed) => {
-                        tracing::info!("✓ Processed: {:?}", image_path.file_name());
+                        tracing::info!("✓ Processed: {}", filename);
+
+                        // Move to done directory
+                        if let Err(e) = self.move_to_done(&processing_path) {
+                            tracing::warn!("✗ Failed to move {} to done: {}", filename, e);
+                        }
+
                         processed_images.push(processed);
                     }
                     Err(e) => {
-                        tracing::warn!("✗ Failed to process {:?}: {}", image_path, e);
-                        // Skip and continue with next image
-                        continue;
+                        tracing::warn!("✗ Failed to process {}: {}", filename, e);
+
+                        // Move back to todo directory on failure
+                        if let Err(e) = self.move_back_to_todo(&processing_path) {
+                            tracing::error!("✗ Failed to move {} back to todo: {}", filename, e);
+                        }
+
+                        failed_count += 1;
                     }
                 }
             }
         }
 
         tracing::info!(
-            "Processing complete: {}/{} images successful",
+            "Processing complete: {} successful, {} failed",
             processed_images.len(),
-            source_images.len()
+            failed_count
         );
 
-        Ok(processed_images)
+        Ok((processed_images, failed_count))
     }
 
     /// Process a single image: decode HEIC, convert, create thumbnails
@@ -111,9 +198,6 @@ impl ImageProcessor {
         // Generate UUID for this image
         let id = Uuid::new_v4();
         let filename = format!("{}.{}", id, format.extension());
-
-        // Create output directories if they don't exist
-        self.ensure_output_dirs()?;
 
         // Save converted original
         let original_path = self.config.output_base_dir.join("original").join(&filename);
@@ -243,16 +327,6 @@ impl ImageProcessor {
                 img.save_with_format(path, ImageLibFormat::Png)?;
             }
         }
-        Ok(())
-    }
-
-    /// Ensure all output directories exist
-    fn ensure_output_dirs(&self) -> Result<()> {
-        fs::create_dir_all(self.config.output_base_dir.join("original"))?;
-        fs::create_dir_all(self.config.output_base_dir.join("thumbnails"))?;
-        fs::create_dir_all(self.config.output_base_dir.join("thumbnails/s"))?;
-        fs::create_dir_all(self.config.output_base_dir.join("thumbnails/m"))?;
-        fs::create_dir_all(self.config.output_base_dir.join("thumbnails/l"))?;
         Ok(())
     }
 }
